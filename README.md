@@ -10,6 +10,8 @@ An R package for downloading GPS and sensor tracking data from the [Glosendas Or
 - **Tidy output** — returns a clean data frame with a `tag_name` column added, `UTC_datetime` parsed as `POSIXct`
 - **Optional CSV backup** — choose whether to save a timestamped CSV file; the R data frame is always returned
 
+- For any comments or suggestions - you are welcome to contact me at: yohay287@gmail.com
+
 ## Installation
 
 ```r
