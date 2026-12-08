@@ -190,6 +190,43 @@ glosendas_list_devices <- function(username, password,
 }
 
 #' @noRd
+#' Turn a portal response (or raw bytes) into a UTF-8 text string.
+#'
+#' httr::content(resp, "text", encoding = "UTF-8") returns NA when the page
+#' contains bytes that are not valid UTF-8 -- for example a device name typed
+#' with an accented letter that the portal stores in Windows-1252 / Latin-1.
+#' An NA page then slips through every later step and ends up as a device
+#' table full of NAs. So we decode in steps and never return NA silently:
+#'   1. valid UTF-8          -> use it as is
+#'   2. otherwise            -> read it as Windows-1252 (a superset of Latin-1)
+#'   3. if even that fails   -> keep the text, show bad bytes as <xx>
+.gl_resp_text <- function(x) {
+  # Accept either an httr response or a raw vector
+  raw <- if (is.raw(x)) x else httr::content(x, "raw")
+  if (length(raw) == 0L) return("")
+
+  # Embedded NUL bytes would make rawToChar() fail, so drop them first
+  raw <- raw[raw != as.raw(0)]
+  txt <- rawToChar(raw)
+
+  # Step 1: already valid UTF-8
+  if (validUTF8(txt)) {
+    Encoding(txt) <- "UTF-8"
+    return(txt)
+  }
+
+  # Step 2: decode as Windows-1252
+  out <- iconv(txt, from = "windows-1252", to = "UTF-8")
+
+  # Step 3: last resort, never NA
+  if (is.na(out))
+    out <- iconv(txt, from = "UTF-8", to = "UTF-8", sub = "byte")
+
+  out
+}
+
+
+#' @noRd
 .gl_login <- function(username, password, verbose = TRUE) {
   if (verbose) message("Logging in as '", username, "' ...")
   h <- httr::handle(.glosendas_env$BASE_URL)
@@ -205,7 +242,13 @@ glosendas_list_devices <- function(username, password,
                      httr::add_headers(
                        `Content-Type` = "application/x-www-form-urlencoded"))
   if (httr::status_code(resp) != 200) stop("Login POST failed.")
-  txt <- httr::content(resp, "text", encoding = "UTF-8")
+
+  # Decode robustly (see .gl_resp_text); an empty page is a real failure
+  txt <- .gl_resp_text(resp)
+  if (is.na(txt) || !nzchar(txt))
+    stop("The portal returned an empty page after login.", call. = FALSE)
+
+  # The login form is still on the page -> credentials were rejected
   if (grepl('name="login"', txt, fixed = TRUE))
     stop("Login failed — check username and password.")
   if (verbose) message("  Login successful.")
@@ -236,8 +279,12 @@ glosendas_list_devices <- function(username, password,
     m <- stringr::str_match_all(
       txt,
       "title: '(\\d+): ([^\\\\]+)\\\\n[^']*'[^\n]{0,50}id: '(\\d+)'")[[1]]
+  # str_match_all() returns a row of NAs (not zero rows) for an NA page, so
+  # incomplete matches are dropped before deciding whether anything was found.
+  m <- m[stats::complete.cases(m), , drop = FALSE]
   if (nrow(m) == 0)
-    stop("No devices found on portal page. Page structure may have changed.")
+    stop("No devices found on portal page. Page structure may have changed.",
+         call. = FALSE)
 
   sns   <- m[, 2]; nms <- trimws(m[, 3]); imeis <- m[, 4]
 
@@ -284,7 +331,7 @@ glosendas_list_devices <- function(username, password,
                        `X-Requested-With` = "XMLHttpRequest",
                        Referer            = .glosendas_env$LOGIN_URL))
   if (httr::status_code(resp) != 200) return(NULL)
-  txt <- httr::content(resp, "text", encoding = "UTF-8")
+  txt <- .gl_resp_text(resp)
   if (nchar(txt) < 10 || txt == "Login failed!") return(NULL)
   for (part in strsplit(txt, "\x1e", fixed = TRUE)[[1]]) {
     m <- stringr::str_match(part, 'name="dl([0-9a-zA-Z]+)cc"')
@@ -319,7 +366,9 @@ glosendas_list_devices <- function(username, password,
     return(list(status = "html_error", lines = NULL))
   # The portal uses \r\r\n as line endings (carriage return + carriage return + newline).
   # We normalise to plain \n before splitting, which eliminates all blank lines.
-  txt_raw <- rawToChar(raw)
+  # Same robust decoding as the login page, so a non-ASCII byte in the CSV
+  # cannot break the gsub() calls below
+  txt_raw <- .gl_resp_text(raw)
   txt_raw <- gsub("\r\r\n", "\n", txt_raw, fixed = TRUE)  # portal-specific: \r\r\n -> \n
   txt_raw <- gsub("\r\n",   "\n", txt_raw, fixed = TRUE)  # standard Windows: \r\n -> \n
   txt_raw <- gsub("\r",     "\n", txt_raw, fixed = TRUE)  # bare \r -> \n
